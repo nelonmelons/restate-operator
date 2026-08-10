@@ -123,4 +123,11 @@ fmt:
 lint:
     cargo clippy
 
-check: fmt lint
+test:
+    cargo test --all-targets
+
+# e2e tests. Docker-gated, so they are #[ignore]d in a plain `cargo test`.
+test-e2e:
+    cargo test --test list_deployments_query -- --ignored --nocapture
+
+check: fmt lint test

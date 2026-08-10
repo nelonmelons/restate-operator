@@ -47,6 +47,7 @@ use crate::{Error, Result};
 
 // Import our reconcilers
 use crate::controllers::restatedeployment::reconcilers;
+use crate::controllers::restatedeployment::sql;
 
 use super::reconcilers::replicaset::{
     POD_TEMPLATE_HASH_LABEL, RESTATE_POD_TEMPLATE_ANNOTATION, RESTATE_TUNNEL_NAME_ANNOTATION,
@@ -941,67 +942,22 @@ impl RestateDeployment {
     }
 
     pub(super) async fn list_deployments(&self, ctx: &Context) -> Result<HashMap<String, bool>> {
-        // This query finds deployments, noting those that are the latest for a particular service, or have an active invocation
-        let sql_query = r#"
-            WITH active_deployments AS (
-                SELECT DISTINCT deployment_id as id
-                FROM sys_service
-                WHERE deployment_id IS NOT NULL
-                UNION
-                SELECT DISTINCT pinned_deployment_id as id
-                FROM sys_invocation_status
-                WHERE pinned_deployment_id IS NOT NULL AND status != 'completed'
-            )
-            SELECT d.id as deployment_id,
-                   a.id IS NOT NULL as active
-            FROM sys_deployment d
-            LEFT JOIN active_deployments a ON d.id = a.id;
-        "#;
-
-        #[derive(Deserialize)]
-        struct DeploymentQueryResult {
-            rows: Vec<DeploymentQueryResultRow>,
-        }
-
-        #[derive(Deserialize)]
-        struct DeploymentQueryResultRow {
-            deployment_id: String,
-            active: bool,
-        }
-
         let resp = ctx
             .request(Method::POST, &self.spec.restate.register, "/query")?
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&serde_json::json!({
-                "query": sql_query
+                "query": sql::LIST_DEPLOYMENTS_QUERY
             }))
             .send()
             .await
             .map_err(Error::AdminCallFailed)?;
-        let response: DeploymentQueryResult = check_admin_response(resp)
+        let response: sql::DeploymentQueryResult = check_admin_response(resp)
             .await?
             .json()
             .await
             .map_err(Error::AdminCallFailed)?;
 
-        let mut endpoints = HashMap::with_capacity(response.rows.len());
-
-        for row in response.rows {
-            match endpoints.entry(row.deployment_id) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    // two rows with same deployment id shouldnt happen...
-                    // we treat the deployment as active if any row is active
-                    if !entry.get() {
-                        entry.insert(row.active);
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(row.active);
-                }
-            }
-        }
-
-        Ok(endpoints)
+        Ok(response.into_deployments())
     }
 
     // Finalizer cleanup (the object was deleted, ensure nothing is orphaned)
