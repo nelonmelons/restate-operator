@@ -53,7 +53,8 @@ use crate::controllers::restatedeployment::cleanup::{
 use crate::controllers::restatedeployment::reconcilers;
 
 use super::reconcilers::replicaset::{
-    POD_TEMPLATE_HASH_LABEL, RESTATE_POD_TEMPLATE_ANNOTATION, RESTATE_TUNNEL_NAME_ANNOTATION,
+    POD_TEMPLATE_HASH_LABEL, RESTATE_POD_TEMPLATE_ANNOTATION, RESTATE_REMOVE_VERSION_AT_ANNOTATION,
+    RESTATE_TUNNEL_NAME_ANNOTATION,
 };
 
 pub(super) const RESTATE_DEPLOYMENT_ID_ANNOTATION: &str = "restate.dev/deployment-id";
@@ -396,6 +397,38 @@ impl RestateDeployment {
                             ),
                         )
                         .await?;
+
+                    // A ReplicaSet re-adopted here was previously superseded, so it may still
+                    // carry the removal deadline cleanup stamped on it while it drained. Nothing
+                    // else clears it: the patch above is a different field manager (so server-side
+                    // apply won't prune it), and `cleanup_old_replicasets` skips the current
+                    // version via `except_rs`. Left in place, a deadline that has already passed
+                    // makes the *next* rollout tear this version down immediately instead of
+                    // giving it drainDelaySeconds.
+                    if existing_replicaset
+                        .annotations()
+                        .contains_key(RESTATE_REMOVE_VERSION_AT_ANNOTATION)
+                    {
+                        debug!(
+                            "Unscheduling removal of re-adopted ReplicaSet {versioned_name} in namespace {namespace}",
+                        );
+
+                        rs_api
+                            .patch_metadata(
+                                &versioned_name,
+                                &PatchParams::apply("restate-operator/remove-version-at").force(),
+                                &Patch::Apply(serde_json::json!({
+                                    "apiVersion": ReplicaSet::api_version(&()),
+                                    "kind": ReplicaSet::kind(&()),
+                                    "metadata": {
+                                        "annotations": {
+                                            RESTATE_REMOVE_VERSION_AT_ANNOTATION: null,
+                                        }
+                                    }
+                                })),
+                            )
+                            .await?;
+                    }
 
                     existing_replicaset
                 } else {
